@@ -1,0 +1,184 @@
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '15'))
+        disableConcurrentBuilds()
+    }
+
+    parameters {
+        choice(
+            name: 'ACTION',
+            choices: ['init', 'plan', 'apply', 'destroy'],
+            description: 'Select the Terraform action to execute'
+        )
+        choice(
+            name: 'ENV',
+            choices: ['dev', 'uat'],
+            description: 'Target environment tfvars file'
+        )
+        booleanParam(
+            name: 'AUTO_APPROVE_AFTER_GATE',
+            defaultValue: true,
+            description: 'Pass -auto-approve after manual Jenkins input approval for apply/destroy'
+        )
+    }
+
+    environment {
+        TF_DIR           = 'terraform'
+        TF_VAR_FILE      = "envs/${params.ENV}.tfvars"
+        TF_IN_AUTOMATION = 'true'
+        LOG_FILE         = 'terraform-execution.log'
+        AZURE_CREDS      = credentials('azure-sp-credentials')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                echo "Checking out repository and preparing execution log..."
+                checkout scm
+                sh """
+                    set -e
+                    echo "=== Terraform Pipeline Run #${BUILD_NUMBER} ===" > "${LOG_FILE}"
+                    echo "Action      : ${params.ACTION}" >> "${LOG_FILE}"
+                    echo "Environment : ${params.ENV}" >> "${LOG_FILE}"
+                    echo "Timestamp   : \$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "${LOG_FILE}"
+                """
+            }
+        }
+
+        stage('Terraform Init & Validate') {
+            steps {
+                script {
+                    try {
+                        withCredentials([
+                            string(credentialsId: 'AZURE_SUBSCRIPTION_ID', variable: 'ARM_SUBSCRIPTION_ID'),
+                            string(credentialsId: 'AZURE_TENANT_ID', variable: 'ARM_TENANT_ID')
+                        ]) {
+                            sh """
+                                set -e
+                                export ARM_CLIENT_ID="\$AZURE_CREDS_USR"
+                                export ARM_CLIENT_SECRET="\$AZURE_CREDS_PSW"
+
+                                cd "${TF_DIR}"
+                                test -f "${TF_VAR_FILE}" || { echo "Missing var file: ${TF_VAR_FILE}"; exit 1; }
+
+                                echo "Running terraform fmt check and init..." | tee -a "../${LOG_FILE}"
+                                terraform fmt -check -recursive | tee -a "../${LOG_FILE}"
+                                terraform init -input=false | tee -a "../${LOG_FILE}"
+
+                                echo "Running terraform validate..." | tee -a "../${LOG_FILE}"
+                                terraform validate | tee -a "../${LOG_FILE}"
+                            """
+                        }
+                    } catch (Exception err) {
+                        currentBuild.result = 'FAILURE'
+                        echo "ERROR during Init/Validate: ${err.message}"
+                        error("Terraform Init/Validate failed.")
+                    }
+                }
+            }
+        }
+
+        stage('Approval Gate (Apply / Destroy)') {
+            when {
+                anyOf {
+                    expression { return params.ACTION == 'apply' }
+                    expression { return params.ACTION == 'destroy' }
+                }
+            }
+            steps {
+                script {
+                    def approvalMessage = params.ACTION == 'destroy'
+                        ? "DESTRUCTIVE ACTION: Approve 'terraform destroy' for environment '${params.ENV}'?"
+                        : "Approve 'terraform apply' for environment '${params.ENV}'?"
+
+                    input(
+                        message: approvalMessage,
+                        ok: "Approve ${params.ACTION.toUpperCase()}",
+                        submitterParameter: 'APPROVED_BY'
+                    )
+                    echo "Action '${params.ACTION}' approved for environment '${params.ENV}'."
+                }
+            }
+        }
+
+        stage('Execute Selected Terraform Action') {
+            steps {
+                script {
+                    try {
+                        withCredentials([
+                            string(credentialsId: 'AZURE_SUBSCRIPTION_ID', variable: 'ARM_SUBSCRIPTION_ID'),
+                            string(credentialsId: 'AZURE_TENANT_ID', variable: 'ARM_TENANT_ID')
+                        ]) {
+                            sh """
+                                set -e
+                                export ARM_CLIENT_ID="\$AZURE_CREDS_USR"
+                                export ARM_CLIENT_SECRET="\$AZURE_CREDS_PSW"
+
+                                cd "${TF_DIR}"
+
+                                case "${params.ACTION}" in
+                                    init)
+                                        echo "Action 'init' already completed in validation stage." | tee -a "../${LOG_FILE}"
+                                        ;;
+                                    plan)
+                                        echo "Running terraform plan for ${params.ENV}..." | tee -a "../${LOG_FILE}"
+                                        terraform plan -input=false -var-file="${TF_VAR_FILE}" -out=tfplan | tee -a "../${LOG_FILE}"
+                                        ;;
+                                    apply)
+                                        echo "Running terraform apply for ${params.ENV}..." | tee -a "../${LOG_FILE}"
+                                        if [ "${params.AUTO_APPROVE_AFTER_GATE}" = "true" ]; then
+                                            terraform apply -input=false -auto-approve -var-file="${TF_VAR_FILE}" | tee -a "../${LOG_FILE}"
+                                        else
+                                            terraform apply -input=false -var-file="${TF_VAR_FILE}" | tee -a "../${LOG_FILE}"
+                                        fi
+                                        ;;
+                                    destroy)
+                                        echo "Running terraform destroy for ${params.ENV}..." | tee -a "../${LOG_FILE}"
+                                        if [ "${params.AUTO_APPROVE_AFTER_GATE}" = "true" ]; then
+                                            terraform destroy -input=false -auto-approve -var-file="${TF_VAR_FILE}" | tee -a "../${LOG_FILE}"
+                                        else
+                                            terraform destroy -input=false -var-file="${TF_VAR_FILE}" | tee -a "../${LOG_FILE}"
+                                        fi
+                                        ;;
+                                    *)
+                                        echo "Unsupported ACTION: ${params.ACTION}" | tee -a "../${LOG_FILE}"
+                                        exit 1
+                                        ;;
+                                esac
+                            """
+                        }
+                    } catch (Exception err) {
+                        currentBuild.result = 'FAILURE'
+                        echo "ERROR executing Terraform '${params.ACTION}': ${err.message}"
+                        error("Terraform '${params.ACTION}' stage failed.")
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            sh """
+                echo "Final Build Status: ${currentBuild.currentResult}" >> "${LOG_FILE}"
+            """
+            archiveArtifacts artifacts: "${LOG_FILE}", allowEmptyArchive: true
+            echo "Pipeline finished with status: ${currentBuild.currentResult}"
+        }
+        success {
+            echo "Terraform '${params.ACTION}' succeeded on '${params.ENV}'."
+        }
+        unstable {
+            echo "Terraform '${params.ACTION}' finished with warnings."
+        }
+        failure {
+            echo "Terraform '${params.ACTION}' failed on '${params.ENV}'. Review console output and ${LOG_FILE}."
+        }
+        aborted {
+            echo "Terraform '${params.ACTION}' was aborted (for example, rejected at the approval gate)."
+        }
+    }
+}
